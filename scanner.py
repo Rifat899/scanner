@@ -6,133 +6,242 @@ from concurrent.futures import ThreadPoolExecutor
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import requests
+import yfinance as yf
 
 # ---------- settings ----------
-TOKENS = ["BTC", "ETH", "BNB", "SOL", "XRP", "DOGE", "ADA", "TRX", "AVAX", "LINK",
-          "DOT", "LTC", "BCH", "NEAR", "UNI", "APT", "ATOM", "XLM", "ARB", "SUI"]
-LENGTHS = [7, 10, 14, 21, 28]   # +DI ribbon lengths
-LEVELS = [20, 30]               # two straight lines in the +DI panel
-BARS = 120                      # days shown on the chart
-URL = "https://data-api.binance.vision/api/v3/klines"
+TOP_N = 25
+BARS = 365                                      # candles shown
+PCT_WINDOW = 100                                # lookback for ADX percentile
+EMAS = {33: "tab:blue", 50: "tab:orange", 200: "tab:red", 350: "tab:purple"}
+LENGTHS = [7, 10, 14, 20, 28, 35, 42, 50]       # ATR% ribbon
+DI_LENGTHS = [9, 14, 21, 28, 35, 42, 49, 56]    # +DI ribbon
+DI_LINES = [20, 25]
+PVT_LENGTHS = [7, 10, 14, 20, 30, 40, 50]
+
+# stablecoins, cash-like funds, wrapped and staked copies
+EXCLUDE = {"USDT", "USDC", "USDS", "USDE", "DAI", "FDUSD", "PYUSD", "TUSD", "USD1",
+           "USDD", "USDG", "RLUSD", "USDF", "USDTB", "BUIDL", "USYC", "USDY", "OUSG",
+           "SUSDE", "SUSDS", "WBTC", "WETH", "WBETH", "STETH", "WSTETH", "WEETH",
+           "CBBTC", "BSC-USD", "RETH", "LBTC", "SOLVBTC", "JITOSOL", "BNSOL", "WBT"}
+# Yahoo symbols that differ from SYMBOL-USD
+YAHOO = {"HYPE": "HYPE32196-USD", "SUI": "SUI20947-USD", "UNI": "UNI7083-USD",
+         "TON": "TON11419-USD", "PEPE": "PEPE24478-USD"}
 
 
-def fetch(token):
+# ---------- token list and data ----------
+def top_coins():
+    params = {"vs_currency": "usd", "order": "market_cap_desc", "per_page": 100, "page": 1}
+    for attempt in range(4):
+        r = requests.get("https://api.coingecko.com/api/v3/coins/markets",
+                         params=params, timeout=30)
+        if r.ok:
+            break
+        time.sleep(20 * (attempt + 1))          # rate limited: wait and retry
+    r.raise_for_status()
+    coins = []
+    for c in r.json():
+        symbol, price = c["symbol"].upper(), c["current_price"]
+        if not price:
+            continue
+        pegged = 0.98 <= price <= 1.02 and abs(c.get("price_change_percentage_24h") or 0) < 0.5
+        if symbol in EXCLUDE or "USD" in symbol or pegged:
+            continue
+        coins.append((symbol, price))
+    return coins
+
+
+def history(ticker, price):
+    """Yahoo history, only if its last price matches CoinGecko (right coin)."""
+    d = yf.Ticker(ticker).history(period="max", interval="1d")
+    if len(d) < 60 or abs(d.Close.iloc[-1] / price - 1) > 0.15:
+        return None
+    today = pd.Timestamp.now(tz="UTC").date()
+    d = d[[t.date() < today for t in d.index]]  # closed candles only
+    return d if len(d) >= 60 else None
+
+
+def fetch(coin):
+    symbol, price = coin
     try:
-        params = {"symbol": f"{token}USDT", "interval": "1d", "limit": 400}
-        r = requests.get(URL, params=params, timeout=15)
-        r.raise_for_status()
-        df = pd.DataFrame(r.json()).iloc[:, :7]
-        df.columns = ["open_time", "open", "high", "low", "close", "volume", "close_time"]
-        df = df[df["close_time"] < time.time() * 1000]      # closed candles only
-        df = df.astype({"high": float, "low": float, "close": float})
-        df.index = pd.to_datetime(df["open_time"], unit="ms")
-        if len(df) < max(LENGTHS) * 3:
-            raise ValueError("not enough history")
-        return token, df
+        d = history(YAHOO.get(symbol, f"{symbol}-USD"), price)
+        if d is None:                           # search for the numbered symbol
+            for q in yf.Search(f"{symbol} USD", max_results=10).quotes:
+                ticker = q.get("symbol", "")
+                if ticker.startswith(symbol) and ticker.endswith("-USD"):
+                    d = history(ticker, price)
+                    if d is not None:
+                        break
+        return symbol, d
     except Exception as e:
-        print(f"{token}: {e}")
-        return token, None
+        print(f"{symbol}: {e}")
+        return symbol, None
 
 
-def di(df, n):
-    """Wilder +DI and -DI."""
-    up = df["high"].diff()
-    down = -df["low"].diff()
-    plus = up.where((up > down) & (up > 0), 0.0)
-    minus = down.where((down > up) & (down > 0), 0.0)
-    prev = df["close"].shift()
-    tr = pd.concat([df["high"] - df["low"], (df["high"] - prev).abs(),
-                    (df["low"] - prev).abs()], axis=1).max(axis=1)
-
-    def rma(s):
-        return s.ewm(alpha=1 / n, adjust=False).mean()
-
-    atr = rma(tr)
-    return 100 * rma(plus) / atr, 100 * rma(minus) / atr
+# ---------- rules from the Colab script ----------
+def wilder(s, n):
+    return s.ewm(alpha=1 / n, adjust=False, min_periods=n).mean()
 
 
-def chart(token, df):
-    values = {n: di(df, n) for n in LENGTHS}
-    plus = pd.DataFrame({n: v[0] for n, v in values.items()}).tail(BARS)
-    bull = pd.DataFrame({n: v[0] > v[1] for n, v in values.items()}).tail(BARS)
-    price = df["close"].tail(BARS)
-    green = bull.sum(axis=1) > len(LENGTHS) / 2             # majority of lengths
+def true_range(d):
+    pc = d.Close.shift()
+    return pd.concat([d.High - d.Low, (d.High - pc).abs(), (d.Low - pc).abs()], axis=1).max(axis=1)
 
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 7), sharex=True,
-                                   height_ratios=[2, 1])
-    ax1.plot(price.index, price, color="black", lw=1.2)
-    for ax in (ax1, ax2):
-        half = pd.Timedelta(hours=12)
-        for day, up in green.items():                       # one band per day
-            ax.axvspan(day - half, day + half, color="green" if up else "red",
-                       alpha=0.12, lw=0)
-    for n in LENGTHS:
-        ax2.plot(plus.index, plus[n], lw=1, label=str(n))
-    for level in LEVELS:
-        ax2.axhline(level, color="gray", ls="--", lw=1)
 
-    state = "GREEN" if green.iloc[-1] else "RED"
-    ax1.set_title(f"{token}/USDT 1d | {state} | {price.index[-1]:%Y-%m-%d}")
-    ax2.set_ylabel("+DI")
-    ax2.legend(ncol=len(LENGTHS), fontsize=8, loc="upper left")
-    fig.autofmt_xdate()
+def di(d, n):
+    up, dn = d.High.diff(), -d.Low.diff()
+    pdm = up.where((up > dn) & (up > 0), 0)
+    mdm = dn.where((dn > up) & (dn > 0), 0)
+    atr = wilder(true_range(d), n)
+    return 100 * wilder(pdm, n) / atr, 100 * wilder(mdm, n) / atr
+
+
+def adx(d, n=14):
+    p, m = di(d, n)
+    return wilder(100 * (p - m).abs() / (p + m), n)
+
+
+def pvt_score(d):
+    flow = d.Volume * d.Close.pct_change()
+    scores = []
+    for n in PVT_LENGTHS:
+        pct = 100 * flow.rolling(n).sum() / d.Volume.rolling(n).sum()
+        peak = pct.abs().rolling(100, min_periods=30).max()
+        scores.append(10 * pct / peak)
+    return pd.concat(scores, axis=1).mean(axis=1, skipna=False)
+
+
+def ribbon(ax, df, up_color, down_color, cmap):
+    for n, c in zip(df.columns, cmap(np.linspace(0.05, 0.9, df.shape[1]))):
+        ax.plot(df[n], color=c, lw=0.8)
+    fast, slow = df.iloc[:, 0], df.iloc[:, -1]
+    ax.fill_between(df.index, fast, slow, where=fast >= slow, color=up_color, alpha=0.25, interpolate=True)
+    ax.fill_between(df.index, fast, slow, where=fast < slow, color=down_color, alpha=0.25, interpolate=True)
+
+
+def chart(name, d):
+    pct = (adx(d).rolling(PCT_WINDOW, min_periods=30).rank(pct=True) * 100).tail(BARS)
+    tr = true_range(d)
+    atr = pd.DataFrame({n: wilder(tr, n) / d.Close * 100 for n in LENGTHS}).tail(BARS)
+    pdi = pd.DataFrame({n: di(d, n)[0] for n in DI_LENGTHS}).tail(BARS)
+    score = pvt_score(d).tail(BARS)
+    close = d.Close.tail(BARS)
+    emas = {n: d.Close.ewm(span=n, adjust=False, min_periods=n).mean() for n in EMAS}
+
+    fig, axes = plt.subplots(5, 1, figsize=(11, 15), sharex=True,
+                             height_ratios=[2.5, 1, 1.3, 1.3, 1.1])
+    ax1, ax2, ax3, ax4, ax5 = axes
+
+    ax1.plot(close, color="black", lw=1.1, label="Price")
+    for n, c in EMAS.items():
+        ax1.plot(emas[n].tail(BARS), color=c, lw=0.9, label=f"EMA {n}")
+    ax1.legend(ncol=5, fontsize=8)
+    ax1.set_title(f"{name}  |  ADX pct {pct.iloc[-1]:.0f}%  |  ATR% {atr[14].iloc[-1]:.1f}"
+                  f"  |  +DI {pdi[14].iloc[-1]:.0f}  |  PVT {score.iloc[-1]:+.1f}"
+                  f"  |  {close.index[-1]:%Y-%m-%d}", fontsize=11)
+
+    ax2.plot(pct, color="tab:orange", lw=1)
+    for y in (20, 80):
+        ax2.axhline(y, ls="--", lw=0.8, color="gray")
+    ax2.set_ylim(0, 100)
+
+    ribbon(ax3, atr, "red", "green", plt.cm.viridis)
+    ribbon(ax4, pdi, "green", "red", plt.cm.turbo)
+    for y in DI_LINES:
+        ax4.axhline(y, ls="--", lw=0.9, color="gray")
+
+    bull, bear = pdi[9] >= pdi[56], pdi[9] < pdi[56]
+    for mask, c in ((bull, "green"), (bear, "red")):
+        ax1.fill_between(pdi.index, 0, 1, where=mask, step="mid", color=c, alpha=0.12,
+                         lw=0, transform=ax1.get_xaxis_transform())
+
+    ax5.plot(score, color="black", lw=0.9)
+    ax5.fill_between(score.index, score, 0, where=score >= 0, color="green", alpha=0.35, interpolate=True)
+    ax5.fill_between(score.index, score, 0, where=score < 0, color="red", alpha=0.35, interpolate=True)
+    ax5.axhline(0, lw=0.8, color="gray")
+    ax5.set_ylim(-10, 10)
+
+    for ax, label in zip(axes, ["Price", "ADX pct", "ATR %", "+DI", "PVT score"]):
+        ax.set_ylabel(label)
+
     fig.tight_layout()
-    path = f"{token}.png"
-    fig.savefig(path, dpi=130)
+    path = f"{name}.png"
+    fig.savefig(path, dpi=110)
     plt.close(fig)
-    return path, state
+
+    last = d.Close.iloc[-1]
+    ema200 = emas[200].iloc[-1]
+    return path, {"green": bool(bull.iloc[-1]),
+                  "ema33": bool(last > emas[33].iloc[-1]),
+                  "ema200": None if pd.isna(ema200) else bool(last > ema200)}
 
 
+# ---------- Telegram ----------
 def telegram(method, **kwargs):
     url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/{method}"
-    r = requests.post(url, timeout=90, **kwargs)
+    r = requests.post(url, timeout=120, **kwargs)
     if not r.ok:
         raise RuntimeError(f"Telegram {r.status_code}: {r.text}")
 
 
 def send_charts(paths, chat_id):
-    for i in range(0, len(paths), 10):                      # 10 per album
+    for i in range(0, len(paths), 10):
         batch = paths[i:i + 10]
         files = {f"p{n}": open(p, "rb") for n, p in enumerate(batch)}
         try:
-            if len(batch) == 1:                             # album needs 2+
-                telegram("sendPhoto", data={"chat_id": chat_id},
-                         files={"photo": files["p0"]})
+            if len(batch) == 1:
+                telegram("sendPhoto", data={"chat_id": chat_id}, files={"photo": files["p0"]})
             else:
                 media = [{"type": "photo", "media": f"attach://{k}"} for k in files]
                 telegram("sendMediaGroup",
-                         data={"chat_id": chat_id, "media": json.dumps(media)},
-                         files=files)
+                         data={"chat_id": chat_id, "media": json.dumps(media)}, files=files)
         finally:
             for f in files.values():
                 f.close()
-        time.sleep(3)
+        time.sleep(5)
+
+
+def line(label, names, total):
+    n = f"{len(names)}/{total}"
+    n = n if label == "Green" else f"({n})"
+    return f"{label} {n}: {', '.join(names) or 'none'}"
 
 
 def main():
     chat_id = os.environ["TELEGRAM_CHAT_ID"]
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        results = list(ex.map(fetch, TOKENS))
+    coins = top_coins()[:TOP_N + 15]            # spares in case some have no data
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        results = list(ex.map(fetch, coins))
 
-    paths, greens, failed = [], [], []
-    for token, df in results:                               # draw one by one
-        if df is None:
-            failed.append(token)
-            continue
-        path, state = chart(token, df)
+    found = [(s, d) for s, d in results if d is not None][:TOP_N]
+    if not found:
+        raise SystemExit("No data for any token")
+    last_used = [s for s, _ in results].index(found[-1][0])
+    skipped = [s for s, d in results[:last_used] if d is None]
+
+    paths, states = [], {}
+    for name, d in found:                       # matplotlib: one at a time
+        path, states[name] = chart(name, d)
         paths.append(path)
-        if state == "GREEN":
-            greens.append(token)
 
-    text = f"+DI scan (1d)\nGreen {len(greens)}/{len(paths)}: {', '.join(greens) or 'none'}"
-    if failed:
-        text += f"\nFailed: {', '.join(failed)}"
+    total = len(states)
+    has200 = {k: v for k, v in states.items() if v["ema200"] is not None}
+    text = "\n".join([
+        "+DI scan (1d)",
+        line("Green", [k for k, v in states.items() if v["green"]], total),
+        line("Above EMA 33", [k for k, v in states.items() if v["ema33"]], total),
+        line("Above EMA 200", [k for k, v in has200.items() if v["ema200"]], len(has200)),
+    ])
+    new = [k for k in states if k not in has200]
+    if new:
+        text += f"\nToo new for EMA 200: {', '.join(new)}"
+    if skipped:
+        text += f"\nNo Yahoo data: {', '.join(skipped)}"
+
     telegram("sendMessage", data={"chat_id": chat_id, "text": text})
     send_charts(paths, chat_id)
-    if not paths:
-        raise SystemExit("No data for any token")
 
 
 if __name__ == "__main__":
