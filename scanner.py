@@ -16,7 +16,9 @@ TOP_N = 25
 BARS = 365                                      # candles shown
 PCT_WINDOW = 100                                # lookback for ADX percentile
 EMAS = {33: "tab:blue", 50: "tab:orange", 200: "tab:red", 350: "tab:purple"}
-LENGTHS = [7, 10, 14, 20, 28, 35, 42, 50]       # ATR% ribbon
+K_LENGTHS = [9, 14, 21, 28, 35, 42, 49, 56]     # KDJ K ribbon
+K_SMOOTH = 3
+K_LINES = [20, 50, 80]
 DI_LENGTHS = [9, 14, 21, 28, 35, 42, 49, 56]    # +DI ribbon
 DI_LINES = [20, 25]
 PVT_LENGTHS = [7, 10, 14, 20, 30, 40, 50]
@@ -25,10 +27,11 @@ PVT_LENGTHS = [7, 10, 14, 20, 30, 40, 50]
 EXCLUDE = {"USDT", "USDC", "USDS", "USDE", "DAI", "FDUSD", "PYUSD", "TUSD", "USD1",
            "USDD", "USDG", "RLUSD", "USDF", "USDTB", "BUIDL", "USYC", "USDY", "OUSG",
            "SUSDE", "SUSDS", "WBTC", "WETH", "WBETH", "STETH", "WSTETH", "WEETH",
-           "CBBTC", "BSC-USD", "RETH", "LBTC", "SOLVBTC", "JITOSOL", "BNSOL", "WBT"}
+           "CBBTC", "BSC-USD", "RETH", "LBTC", "SOLVBTC", "JITOSOL", "BNSOL", "WBT",
+           "FIGR_HELOC", "EURSAFO"}                     # tokenized loans and funds
 # Yahoo symbols that differ from SYMBOL-USD
 YAHOO = {"HYPE": "HYPE32196-USD", "SUI": "SUI20947-USD", "UNI": "UNI7083-USD",
-         "TON": "TON11419-USD", "PEPE": "PEPE24478-USD"}
+         "TON": "TON11419-USD", "PEPE": "PEPE24478-USD", "TAO": "TAO22974-USD"}
 
 
 # ---------- token list and data ----------
@@ -61,9 +64,9 @@ def history(ticker, price):
     return d                                    # keeps today's live candle
 
 
-def binance_days(symbol, ticker):
+def binance_days(symbol, ticker, limit=15):
     r = requests.get("https://data-api.binance.vision/api/v3/klines",
-                     params={"symbol": f"{symbol}USDT", "interval": "1d", "limit": 15}, timeout=15)
+                     params={"symbol": f"{symbol}USDT", "interval": "1d", "limit": limit}, timeout=15)
     r.raise_for_status()
     rows = r.json()
     df = pd.DataFrame([[float(x[i]) for i in (1, 2, 3, 4, 7)] for x in rows],
@@ -111,25 +114,44 @@ def add_live(symbol, ticker, d):
     return d
 
 
+def yahoo_daily(symbol, price):
+    """Try the known ticker, then Yahoo search for the numbered one."""
+    ticker = YAHOO.get(symbol, f"{symbol}-USD")
+    d = history(ticker, price)
+    if d is not None:
+        return ticker, d
+    for q in yf.Search(f"{symbol} USD", max_results=10).quotes:
+        ticker = q.get("symbol", "")
+        if ticker.startswith(symbol) and ticker.endswith("-USD"):
+            d = history(ticker, price)
+            if d is not None:
+                return ticker, d
+    return None, None
+
+
 def fetch(coin):
     symbol, price = coin
+    ticker, d = None, None
+    for attempt in range(3):                    # Yahoo sometimes fails once
+        try:
+            ticker, d = yahoo_daily(symbol, price)
+        except Exception as e:
+            print(f"{symbol} Yahoo: {e}")
+        if d is not None:
+            break
+        time.sleep(2 * (attempt + 1))
     try:
-        ticker = YAHOO.get(symbol, f"{symbol}-USD")
-        d = history(ticker, price)
-        if d is None:                           # search for the numbered symbol
-            for q in yf.Search(f"{symbol} USD", max_results=10).quotes:
-                ticker = q.get("symbol", "")
-                if ticker.startswith(symbol) and ticker.endswith("-USD"):
-                    d = history(ticker, price)
-                    if d is not None:
-                        break
         if d is not None:
             d = add_live(symbol, ticker, d)
+        else:                                   # backup: Binance history
+            b = binance_days(symbol, None, limit=1000)
+            if len(b) >= 60 and abs(b.Close.iloc[-1] / price - 1) <= 0.15:
+                d = b
+        if d is not None:
             print(f"{symbol}: last candle {d.index[-1]:%Y-%m-%d}")
-        return symbol, d
     except Exception as e:
-        print(f"{symbol}: {e}")
-        return symbol, None
+        print(f"{symbol} Binance: {e}")
+    return symbol, d
 
 
 # ---------- rules from the Colab script ----------
@@ -165,6 +187,20 @@ def pvt_score(d):
     return pd.concat(scores, axis=1).mean(axis=1, skipna=False)
 
 
+def k_ribbon(d):
+    out = {}
+    for n in K_LENGTHS:
+        low = d.Low.rolling(n).min()
+        high = d.High.rolling(n).max()
+        rsv = 100 * (d.Close - low) / (high - low).replace(0, np.nan)
+        rsv = rsv.iloc[n - 1:].fillna(50)
+        # K = (prev K * (SMOOTH-1) + RSV) / SMOOTH, seeded at 50
+        seeded = np.concatenate([[50.0], rsv.to_numpy()])
+        k = pd.Series(seeded).ewm(alpha=1 / K_SMOOTH, adjust=False).mean()
+        out[n] = pd.Series(k.to_numpy()[1:], index=rsv.index)
+    return pd.DataFrame(out, index=d.index)
+
+
 def ribbon(ax, df, up_color, down_color, cmap):
     for n, c in zip(df.columns, cmap(np.linspace(0.05, 0.9, df.shape[1]))):
         ax.plot(df[n], color=c, lw=0.8)
@@ -175,22 +211,21 @@ def ribbon(ax, df, up_color, down_color, cmap):
 
 def chart(name, d):
     pct = (adx(d).rolling(PCT_WINDOW, min_periods=30).rank(pct=True) * 100).tail(BARS)
-    tr = true_range(d)
-    atr = pd.DataFrame({n: wilder(tr, n) / d.Close * 100 for n in LENGTHS}).tail(BARS)
+    k = k_ribbon(d).tail(BARS)
     pdi = pd.DataFrame({n: di(d, n)[0] for n in DI_LENGTHS}).tail(BARS)
     score = pvt_score(d).tail(BARS)
     close = d.Close.tail(BARS)
     emas = {n: d.Close.ewm(span=n, adjust=False, min_periods=n).mean() for n in EMAS}
 
     fig, axes = plt.subplots(5, 1, figsize=(11, 15), sharex=True,
-                             height_ratios=[2.5, 1, 1.3, 1.3, 1.1])
+                             height_ratios=[2.5, 1, 1.8, 1.3, 1.1])
     ax1, ax2, ax3, ax4, ax5 = axes
 
     ax1.plot(close, color="black", lw=1.1, label="Price")
     for n, c in EMAS.items():
         ax1.plot(emas[n].tail(BARS), color=c, lw=0.9, label=f"EMA {n}")
     ax1.legend(ncol=5, fontsize=8)
-    ax1.set_title(f"{name}  |  ADX pct {pct.iloc[-1]:.0f}%  |  ATR% {atr[14].iloc[-1]:.1f}"
+    ax1.set_title(f"{name}  |  ADX pct {pct.iloc[-1]:.0f}%  |  K9 {k[9].iloc[-1]:.0f}"
                   f"  |  +DI {pdi[14].iloc[-1]:.0f}  |  PVT {score.iloc[-1]:+.1f}"
                   f"  |  {close.index[-1]:%Y-%m-%d} live", fontsize=11)
 
@@ -199,7 +234,16 @@ def chart(name, d):
         ax2.axhline(y, ls="--", lw=0.8, color="gray")
     ax2.set_ylim(0, 100)
 
-    ribbon(ax3, atr, "red", "green", plt.cm.viridis)
+    colors = plt.cm.turbo(np.linspace(1, 0, len(K_LENGTHS)))   # dark red -> dark purple
+    for n, c in zip(K_LENGTHS, colors):
+        ax3.plot(k[n], color=c, lw=1, label=f"K{n}")
+    fast, slow = k[K_LENGTHS[0]], k[K_LENGTHS[-1]]
+    for mask, c in ((fast >= slow, "green"), (fast < slow, "red")):
+        ax3.fill_between(k.index, fast, slow, where=mask, color=c, alpha=0.15, interpolate=True)
+    for y in K_LINES:
+        ax3.axhline(y, ls="--", lw=0.8, color="gray")
+    ax3.set_ylim(0, 100)
+    ax3.legend(ncol=len(K_LENGTHS), fontsize=7, loc="upper left")
     ribbon(ax4, pdi, "green", "red", plt.cm.turbo)
     for y in DI_LINES:
         ax4.axhline(y, ls="--", lw=0.9, color="gray")
@@ -215,7 +259,7 @@ def chart(name, d):
     ax5.axhline(0, lw=0.8, color="gray")
     ax5.set_ylim(-10, 10)
 
-    for ax, label in zip(axes, ["Price", "ADX pct", "ATR %", "+DI", "PVT score"]):
+    for ax, label in zip(axes, ["Price", "ADX pct", "KDJ K", "+DI", "PVT score"]):
         ax.set_ylabel(label)
 
     fig.tight_layout()
@@ -293,7 +337,7 @@ def main():
     if new:
         text += f"\nToo new for EMA 200: {', '.join(new)}"
     if skipped:
-        text += f"\nNo Yahoo data: {', '.join(skipped)}"
+        text += f"\nNo data: {', '.join(skipped)}"
 
     if old:
         text += f"\nOlder data: {', '.join(old)}"
