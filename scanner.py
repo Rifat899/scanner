@@ -58,15 +58,64 @@ def history(ticker, price):
     d = yf.Ticker(ticker).history(period="max", interval="1d")
     if len(d) < 60 or abs(d.Close.iloc[-1] / price - 1) > 0.15:
         return None
-    today = pd.Timestamp.now(tz="UTC").date()
-    d = d[[t.date() < today for t in d.index]]  # closed candles only
-    return d if len(d) >= 60 else None
+    return d                                    # keeps today's live candle
+
+
+def binance_days(symbol, ticker):
+    r = requests.get("https://data-api.binance.vision/api/v3/klines",
+                     params={"symbol": f"{symbol}USDT", "interval": "1d", "limit": 15}, timeout=15)
+    r.raise_for_status()
+    rows = r.json()
+    df = pd.DataFrame([[float(x[i]) for i in (1, 2, 3, 4, 7)] for x in rows],
+                      columns=["Open", "High", "Low", "Close", "Volume"])
+    df.index = pd.to_datetime([x[0] for x in rows], unit="ms", utc=True)
+    return df
+
+
+def hourly_days(symbol, ticker):
+    """Build daily candles from Yahoo hourly data (for coins not on Binance)."""
+    h = yf.Ticker(ticker).history(period="7d", interval="1h")
+    h.index = pd.to_datetime(h.index, utc=True)
+    g = h.resample("1D")
+    df = g.agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+    full = (g.Close.count() >= 23) | (df.index == pd.Timestamp.now(tz="UTC").normalize())
+    return df[full & df.Close.notna()]          # full days, plus today so far
+
+
+def add_live(symbol, ticker, d):
+    """Refresh today's live candle and add any day Yahoo is missing."""
+    d = d[["Open", "High", "Low", "Close", "Volume"]].copy()
+    d.index = pd.to_datetime(d.index, utc=True).normalize()
+    d = d[~d.index.duplicated(keep="last")]
+    today = pd.Timestamp.now(tz="UTC").normalize()
+    for source in (binance_days, hourly_days):
+        try:
+            new = source(symbol, ticker)
+            both = new.index.intersection(d.index[d.index < today])
+            if len(both) and abs(new.Close[both[-1]] / d.Close[both[-1]] - 1) > 0.05:
+                continue                        # a different coin
+            last_closed = d.index[d.index < today][-1]
+            add = new[((new.index > last_closed) | (new.index == today))
+                      & (new.index <= today)].copy()
+            if add.empty:
+                continue
+            if len(both):                       # match Yahoo's volume scale
+                ratio = (d.Volume[both] / new.Volume[both].replace(0, np.nan)).median()
+                add["Volume"] *= ratio
+            add["Volume"] = add["Volume"].where(add["Volume"] > 0, d.Volume.tail(20).median())
+            d = pd.concat([d[~d.index.isin(add.index)], add]).sort_index()
+            if today in add.index:
+                break
+        except Exception as e:
+            print(f"{symbol} {source.__name__}: {e}")
+    return d
 
 
 def fetch(coin):
     symbol, price = coin
     try:
-        d = history(YAHOO.get(symbol, f"{symbol}-USD"), price)
+        ticker = YAHOO.get(symbol, f"{symbol}-USD")
+        d = history(ticker, price)
         if d is None:                           # search for the numbered symbol
             for q in yf.Search(f"{symbol} USD", max_results=10).quotes:
                 ticker = q.get("symbol", "")
@@ -74,6 +123,9 @@ def fetch(coin):
                     d = history(ticker, price)
                     if d is not None:
                         break
+        if d is not None:
+            d = add_live(symbol, ticker, d)
+            print(f"{symbol}: last candle {d.index[-1]:%Y-%m-%d}")
         return symbol, d
     except Exception as e:
         print(f"{symbol}: {e}")
@@ -140,7 +192,7 @@ def chart(name, d):
     ax1.legend(ncol=5, fontsize=8)
     ax1.set_title(f"{name}  |  ADX pct {pct.iloc[-1]:.0f}%  |  ATR% {atr[14].iloc[-1]:.1f}"
                   f"  |  +DI {pdi[14].iloc[-1]:.0f}  |  PVT {score.iloc[-1]:+.1f}"
-                  f"  |  {close.index[-1]:%Y-%m-%d}", fontsize=11)
+                  f"  |  {close.index[-1]:%Y-%m-%d} live", fontsize=11)
 
     ax2.plot(pct, color="tab:orange", lw=1)
     for y in (20, 80):
@@ -228,8 +280,11 @@ def main():
 
     total = len(states)
     has200 = {k: v for k, v in states.items() if v["ema200"] is not None}
+    newest = max(d.index[-1] for _, d in found)
+    old = [s for s, d in found if d.index[-1] < newest]
     text = "\n".join([
-        "+DI scan (1d)",
+        f"+DI scan (1d) | live candle {newest:%Y-%m-%d}, "
+        f"checked {pd.Timestamp.now(tz='Asia/Dhaka'):%H:%M} BD",
         line("Green", [k for k, v in states.items() if v["green"]], total),
         line("Above EMA 33", [k for k, v in states.items() if v["ema33"]], total),
         line("Above EMA 200", [k for k, v in has200.items() if v["ema200"]], len(has200)),
@@ -239,6 +294,9 @@ def main():
         text += f"\nToo new for EMA 200: {', '.join(new)}"
     if skipped:
         text += f"\nNo Yahoo data: {', '.join(skipped)}"
+
+    if old:
+        text += f"\nOlder data: {', '.join(old)}"
 
     telegram("sendMessage", data={"chat_id": chat_id, "text": text})
     send_charts(paths, chat_id)
